@@ -11,6 +11,8 @@
 #include <unistd.h>
 #include<map>
 #include<sstream>
+#include <filesystem>
+#include <fstream>
 #include "http.hpp"
 
 
@@ -18,6 +20,7 @@ namespace {
 
     constexpr std::size_t kHeaderlim=static_cast<std::size_t>(kMaxRequest); 
 
+    namespace fs = std::filesystem;
     class FDGuard {
         public:
             explicit FDGuard(int fd) noexcept : fd_(fd){}
@@ -218,6 +221,8 @@ std::string reason_phrase(int status)
     case 405: return "Method Not Allowed";
     case 431: return "Request Header Fields Too Large";
     case 505: return "HTTP Version Not Supported";
+    case 403: return "Forbidden";
+    case 500: return "Internal Server Error";
     default: return "Error";
     }
 }
@@ -233,25 +238,150 @@ HttpResponse error_resp(int status){
     return resp;
 }
 
-HttpResponse route_resp(const HttpRequest &req){
+//辅助函数，帮助解码
+
+int hex_value(char c)
+{
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+}
+
+bool percent_decode(const std::string& input, std::string& output)
+{
+    output.clear();
+    output.reserve(input.size());
+
+    for (std::size_t i = 0; i < input.size(); ++i) {
+        const char c = input[i];
+
+        if (c == '%') {
+            if (i + 2 >= input.size()) return false;
+
+            const int high = hex_value(input[i + 1]);
+            const int low = hex_value(input[i + 2]);
+            if (high < 0 || low < 0) return false;
+
+            const char decoded = static_cast<char>((high << 4) | low);
+            if (decoded == '\0') return false;
+
+            output.push_back(decoded);
+            i += 2;
+        } else {
+            if (c == '\0') return false;
+            output.push_back(c);
+        }
+    }
+    return true;
+}
+
+//解析安全URL路径
+
+bool path_is_inside(const fs::path& root, const fs::path& path)
+{
+    const fs::path relative = path.lexically_relative(root);//root到path的相对路径
+    if (relative.empty()) return false;
+
+    for (const fs::path& part : relative) {
+        if (part == "..") return false;
+    }
+    return true;
+}
+
+// 返回 0 表示找到了可读的普通文件；否则返回应该回复的 HTTP 状态码
+int resolve_static_file(const fs::path& root,
+                        const std::string& target,
+                        fs::path& result)
+{
+    const std::size_t query = target.find('?');
+    const std::string raw_path = target.substr(0, query);
+
+    std::string decoded;
+    if (!percent_decode(raw_path, decoded) ||
+        decoded.empty() || decoded.front() != '/') {
+        return 400;
+    }
+
+    std::size_t first = 0;
+    while (first < decoded.size() && decoded[first] == '/') {
+        ++first;
+    }
+    const fs::path relative = decoded.substr(first);
+
+    std::error_code ec;
+    fs::path resolved = fs::weakly_canonical(root / relative, ec);
+    if (ec) return 404;
+    if (!path_is_inside(root, resolved)) return 403;
+
+    fs::file_status st = fs::status(resolved, ec);
+    if (ec || !fs::exists(st)) return 404;
+
+    if (fs::is_directory(st)) {
+        resolved = fs::weakly_canonical(resolved / "index.html", ec);
+        if (ec) return 404;
+        if (!path_is_inside(root, resolved)) return 403;
+
+        st = fs::status(resolved, ec);
+        if (ec || !fs::exists(st)) return 403;
+    }
+    if (!fs::is_regular_file(st)) return 403;
+    result = resolved;
+    return 0;
+}
+
+//content type
+std::string mime_type(const fs::path& path)
+{
+    static const std::map<std::string, std::string> types = {
+        {".html", "text/html; charset=utf-8"},
+        {".css", "text/css; charset=utf-8"},
+        {".js", "application/javascript; charset=utf-8"},
+        {".json", "application/json; charset=utf-8"},
+        {".txt", "text/plain; charset=utf-8"},
+        {".png", "image/png"},
+        {".jpg", "image/jpeg"},
+        {".jpeg", "image/jpeg"},
+        {".svg", "image/svg+xml"},
+        {".ico", "image/x-icon"},
+    };
+
+    const std::string ext = lower_ascii(path.extension().string());
+    const auto it = types.find(ext);
+    if (it == types.end()) {
+        return "application/octet-stream";
+    }
+    return it->second;
+}
+
+HttpResponse route_resp(const HttpRequest &req,const fs::path& root){
 
     if(req.method != "GET" && req.method!="HEAD"){
         return error_resp(405);
     }
-    HttpResponse resp;
-    if(req.aim == "/"){
-         resp.content_type = "text/html; charset=utf-8";
-        resp.body =
-            "<!doctype html><meta charset=\"utf-8\">"
-            "<h1>mini_http day 2</h1>\n";
-        return resp;
-    }
-    if (req.aim == "/hello") {
+    if(req.aim == "/hello"){
+        HttpResponse resp;
         resp.body = "Hello from mini_http!\n";
         return resp;
     }
-
-    return error_resp(404);
+    fs::path fpath;
+    const int res_status = resolve_static_file(root,req.aim,fpath);
+    if(res_status!=0){
+        return error_resp(res_status);
+    }
+    std::ifstream file(fpath ,std::ios::binary);
+    if(!file){
+        return  error_resp(403);
+    }
+    std::ostringstream content;
+    content << file.rdbuf();
+    if(file.bad()){
+        return error_resp(500);
+    }
+    HttpResponse resp;
+    resp.body=content.str();
+    resp.content_type = mime_type(fpath);
+    return resp;
 }
 
 //统一序列化
@@ -302,7 +432,7 @@ void send_response(int fd, const HttpResponse& resp, bool have_body)
     (void)send_all(fd, bytes);
 }
 
-void handle_cli(int fd){
+void handle_cli(int fd,const fs::path& root){
     std::string raw;
     const ReadResult rr = read_req(fd,raw);
     if(rr == ReadResult::Closed){
@@ -340,7 +470,7 @@ void handle_cli(int fd){
         std::cout<<key<<"=["<<val<<"]\n";
     }
 
-    const HttpResponse resp = route_resp(req);
+    const HttpResponse resp = route_resp(req,root);
     send_response(fd,resp,req.method!="HEAD");
 
 
@@ -372,6 +502,16 @@ int main(int argc,char* argv[]){
             return 1;
         }
     }
+
+    //规范路径
+    std:: error_code ec;
+    const fs::path root_path = fs::canonical(root,ec);
+    if(ec || !fs::is_directory(root_path,ec)) {
+        std::cerr<< "错误：静态根目录无效： "<< root <<": "
+        <<(ec?ec.message():"not a directory" )<<"\n";
+        return 1;
+    }
+
 
     //开始监听
 
@@ -409,7 +549,7 @@ int main(int argc,char* argv[]){
 
      std::cout << "mini_http " << kVersion << "\n"
               << "正在监听: http://0.0.0.0:" << port << "\n"
-              << "根目录:   " << root << "暂时无文件\n";
+              << "根目录:   " << root_path.string() << "\n";
 
     
     
@@ -433,7 +573,7 @@ int main(int argc,char* argv[]){
 
             std::cout<<"客户端: "<<(ok?buf:"?")<<":"<<ntohs(peer.sin_port)<<"\n";
 
-            handle_cli(client.get());
+            handle_cli(client.get(),root_path);
 
 
     }
