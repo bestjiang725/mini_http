@@ -13,10 +13,10 @@ add_compile_options(-Wall -Wextra -Wpedantic -Wshadow -Wconversion)
 
 add_executable(mini_http
     src/main.cpp
+    src/http.cpp
 )
 
 target_include_directories(mini_http PRIVATE include)
 
-#链接线程库
 find_package(Threads REQUIRED)
 target_link_libraries(mini_http PRIVATE Threads::Threads)
