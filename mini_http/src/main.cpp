@@ -11,14 +11,25 @@
 #include <string>
 #include <sys/socket.h>
 #include <unistd.h>
+#include<sys/time.h>
 
+#include<csignal>
+#include<poll.h>
 #include "http.hpp"
+#include"thread_pool.hpp"
 
 namespace {
 
 constexpr std::size_t kHeaderlim = static_cast<std::size_t>(kMaxRequest);
 
 namespace fs = std::filesystem;
+
+volatile std::sig_atomic_t g_stop = 0;
+
+void on_signal(int)
+{
+    g_stop = 1;
+}
 
 class FDGuard {
 public:
@@ -133,6 +144,27 @@ void send_response(int fd, const HttpResponse& resp, bool have_body)
     (void)send_all(fd, bytes);
 }
 
+
+bool set_timeout(int fd,int second){
+    timeval tv{};
+    tv.tv_sec=second;
+    tv.tv_usec=0;
+
+    if (::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv,
+                     static_cast<socklen_t>(sizeof(tv))) < 0) {
+        print_errno("setsockopt(SO_RCVTIMEO)");
+        return false;
+    }
+
+    if (::setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv,
+                     static_cast<socklen_t>(sizeof(tv))) < 0) {
+        print_errno("setsockopt(SO_SNDTIMEO)");
+        return false;
+    }
+
+    return true;
+}
+
 void handle_cli(int fd, const fs::path& root)
 {
     std::string raw;
@@ -242,7 +274,39 @@ int main(int argc, char* argv[])
               << "正在监听: http://0.0.0.0:" << port << "\n"
               << "根目录:   " << root_path.string() << "\n";
 
-    for (;;) {
+//线程池启动
+    Thread_Pool pool(4);          
+
+    std::signal(SIGINT,on_signal);
+    std::signal(SIGTERM,on_signal);
+
+    int exit_status=0;
+    while(!g_stop){
+        pollfd pfd{};
+        pfd.fd=listen_fd.get();
+        pfd.events=POLLIN;
+        const int ready=::poll(&pfd,1,200);
+        if(ready<0){
+            if(errno==EINTR){
+                continue;
+            }
+            print_errno("poll");
+            exit_status=1;
+            break;
+        }
+        if(ready==0){
+            continue;
+        }
+        if(!(pfd.revents&POLLIN)){
+            if (pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) {
+                std::cerr << "监听 socket 出现错误事件\n";
+                exit_status = 1;
+                break;
+            }
+            continue;
+        }
+
+    
         sockaddr_in peer{};
         socklen_t peer_len = static_cast<socklen_t>(sizeof(peer));
         const int cli_fd = ::accept(
@@ -252,16 +316,30 @@ int main(int argc, char* argv[])
                 continue;
             }
             print_errno("accept");
-            return 1;
+            exit_status=1;
+            break;
+        }
+        if(!set_timeout(cli_fd,5)){
+            ::close(cli_fd);
+            continue;
         }
 
-        FDGuard client(cli_fd);
+        
         char ip[INET_ADDRSTRLEN] = {};
         const char* ok = ::inet_ntop(
             AF_INET, &peer.sin_addr, ip, static_cast<socklen_t>(sizeof(ip)));
         std::cout << "客户端: " << (ok ? ip : "?") << ":"
                   << ntohs(peer.sin_port) << "\n";
-
-        handle_cli(client.get(), root_path);
+            
+        if (!pool.submit([cli_fd, root_path]() {
+                FDGuard client(cli_fd);
+                handle_cli(client.get(), root_path);
+            })) {
+            ::close(cli_fd);
+        }
+        
     }
+
+    pool.stop();
+    return exit_status;
 }

@@ -14,6 +14,7 @@ add_compile_options(-Wall -Wextra -Wpedantic -Wshadow -Wconversion)
 add_executable(mini_http
     src/main.cpp
     src/http.cpp
+    src/thread_pool.cpp
 )
 
 target_include_directories(mini_http PRIVATE include)
