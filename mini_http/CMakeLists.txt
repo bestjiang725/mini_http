@@ -21,3 +21,17 @@ target_include_directories(mini_http PRIVATE include)
 
 find_package(Threads REQUIRED)
 target_link_libraries(mini_http PRIVATE Threads::Threads)
+
+include(CTest)
+
+if(BUILD_TESTING)
+    find_package(Python3 REQUIRED COMPONENTS Interpreter)
+
+    add_test(
+        NAME integration
+        COMMAND Python3::Interpreter
+                ${CMAKE_CURRENT_SOURCE_DIR}/tests/integration.py
+                $<TARGET_FILE:mini_http>
+    )
+    set_tests_properties(integration PROPERTIES TIMEOUT 30)
+endif()

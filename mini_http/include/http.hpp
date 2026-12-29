@@ -5,7 +5,7 @@
 #include <map>
 #include <string>
 
-constexpr const char* kVersion = "0.1.0";
+constexpr const char* kVersion = "1.0.0";
 constexpr int kDefaultPort = 8080;
 constexpr int kMaxRequest = 8192;
 
